@@ -27,9 +27,18 @@ application = app
 handler = app
 # ---------- Configuration ----------
 
+# BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+
+# os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+if os.environ.get("VERCEL"):
+    DOWNLOAD_DIR = "/tmp/downloads"
+else:
+    DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -369,11 +378,11 @@ def delete_file(name):
 
 # ---------- Run Server ----------
 
-# if __name__ == "__main__":
-#     app.run(
-#         # host="127.0.0.1",
-#         host="0.0.0.0",
-#         port=5000,
-#         debug=False,
-#         threaded=True
-#     )
+if __name__ == "__main__":
+    app.run(
+        # host="127.0.0.1",
+        host="0.0.0.0",
+        port=5000,
+        debug=False,
+        threaded=True
+    )
