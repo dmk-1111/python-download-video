@@ -35,7 +35,7 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 # Get FFmpeg executable from the installed Python package
 try:
-    FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
+    FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()    
 except Exception as e:
     print(f"FFmpeg package error: {e}")
     FFMPEG_PATH = None
@@ -43,6 +43,20 @@ except Exception as e:
 
 jobs = {}
 jobs_lock = threading.Lock()
+
+@app.get("/")
+def home():
+    return jsonify(
+        ok=True,
+        message="🚀 Video Downloader API is running successfully!",
+        ffmpeg=FFMPEG_AVAILABLE if "FFMPEG_AVAILABLE" in globals() else None,
+        endpoints=[
+            "/api/status",
+            "/api/info",
+            "/api/download",
+            "/api/files"
+        ]
+    )
 
 
 # ---------- FFmpeg ----------
@@ -357,7 +371,8 @@ def delete_file(name):
 
 if __name__ == "__main__":
     app.run(
-        host="0.0.0.0",
+        host="127.0.0.1",
+        # host="0.0.0.0",
         port=5000,
         debug=False,
         threaded=True
