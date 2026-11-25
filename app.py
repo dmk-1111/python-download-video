@@ -23,6 +23,8 @@ import imageio_ffmpeg
 from flask import Flask, jsonify, request, send_from_directory
 
 app = Flask(__name__)
+application = app
+handler = app
 # ---------- Configuration ----------
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
