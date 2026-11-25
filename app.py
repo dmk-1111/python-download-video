@@ -22,7 +22,7 @@ import imageio_ffmpeg
 
 from flask import Flask, jsonify, request, send_from_directory
 
-
+app = Flask(__name__)
 # ---------- Configuration ----------
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -38,8 +38,6 @@ except Exception as e:
     print(f"FFmpeg package error: {e}")
     FFMPEG_PATH = None
 
-
-app = Flask(__name__)
 
 jobs = {}
 jobs_lock = threading.Lock()
