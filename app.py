@@ -18,9 +18,10 @@ YouTube "Sign in to confirm you're not a bot" fix - provide cookies ONE of these
 Videos are saved to ./downloads.
 """
 
+import base64
+import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -93,33 +94,128 @@ if FFMPEG_AVAILABLE:
 
 # ---------- Cookies (fixes the YouTube bot check) ----------
 
+NETSCAPE_HEADER = "# Netscape HTTP Cookie File"
+
+
+def normalize_cookies(raw):
+    """
+    Convert whatever cookie text we were given into valid Netscape format.
+
+    Handles the usual problems:
+      - JSON exports (EditThisCookie / Cookie-Editor style)
+      - tabs turned into spaces (happens when pasting into env var boxes)
+      - literal "\\n" instead of real new lines
+      - missing "# Netscape HTTP Cookie File" header
+      - Windows line endings / BOM
+    Returns the fixed text, or None if no cookie lines were found.
+    """
+    text = raw.lstrip("﻿").strip()
+    if not text:
+        return None
+
+    # Env var UIs sometimes store new lines as the two characters \ and n
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\n", "\n")
+    text = text.replace("\\t", "\t").replace("\r\n", "\n").replace("\r", "\n")
+
+    lines = []
+
+    # --- JSON export ---
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                data = data.get("cookies", [])
+            for c in data:
+                domain = c.get("domain", "")
+                if not domain:
+                    continue
+                include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+                expiry = int(c.get("expirationDate") or c.get("expires") or 0)
+                lines.append("\t".join([
+                    domain,
+                    include_sub,
+                    c.get("path", "/"),
+                    "TRUE" if c.get("secure") else "FALSE",
+                    str(expiry),
+                    str(c.get("name", "")),
+                    str(c.get("value", "")),
+                ]))
+        except (ValueError, AttributeError, TypeError) as e:
+            print(f"Cookies: could not parse JSON cookies: {e}")
+            return None
+
+    # --- Netscape-ish text ---
+    else:
+        for line in text.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            # "#HttpOnly_" lines are real cookies; other "#" lines are comments
+            if line.startswith("#") and not line.startswith("#HttpOnly_"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 7:
+                parts = line.split(None, 6)  # tabs became spaces -> re-split
+            if len(parts) != 7:
+                continue
+            lines.append("\t".join(p.strip() for p in parts))
+
+    if not lines:
+        return None
+    return NETSCAPE_HEADER + "\n" + "\n".join(lines) + "\n"
+
+
 def build_cookie_opts():
     """
     Build yt-dlp cookie options from the environment.
 
-    yt-dlp WRITES to its cookie file, so we always give it a private copy in
-    the temp directory instead of the original (which may be read-only).
+    The cookie data is always cleaned up and written to a private file in the
+    temp directory, because yt-dlp WRITES to its cookie file and the original
+    may be read-only or badly formatted.
     """
-    tmp_cookie_path = os.path.join(tempfile.gettempdir(), "cookies.txt")
+    tmp_cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies_clean.txt")
 
-    # 1) Full cookies.txt content in an env var (best for Railway/Render/etc.)
-    cookie_text = os.environ.get("YTDLP_COOKIES", "")
-    if cookie_text.strip():
-        with open(tmp_cookie_path, "w", encoding="utf-8") as f:
-            f.write(cookie_text.replace("\\n", "\n"))
-        print("Cookies: loaded from YTDLP_COOKIES")
+    def save(raw, source):
+        fixed = normalize_cookies(raw)
+        if not fixed:
+            print(f"Cookies: {source} has no valid cookie lines - ignoring it")
+            return None
+        with open(tmp_cookie_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(fixed)
+        count = fixed.count("\n") - 1
+        print(f"Cookies: loaded {count} cookies from {source}")
         return {"cookiefile": tmp_cookie_path}
 
-    # 2) A cookies.txt file on disk
+    # 1) Base64 of cookies.txt in an env var (safest for any hosting panel)
+    b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    if b64:
+        try:
+            raw = base64.b64decode(b64).decode("utf-8", errors="replace")
+            opts = save(raw, "YTDLP_COOKIES_B64")
+            if opts:
+                return opts
+        except Exception as e:
+            print(f"Cookies: YTDLP_COOKIES_B64 is not valid base64: {e}")
+
+    # 2) Full cookies.txt text in an env var
+    cookie_text = os.environ.get("YTDLP_COOKIES", "")
+    if cookie_text.strip():
+        opts = save(cookie_text, "YTDLP_COOKIES")
+        if opts:
+            return opts
+
+    # 3) A cookies file on disk
     cookie_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip() or os.path.join(
         BASE_DIR, "cookies.txt"
     )
     if os.path.isfile(cookie_file):
-        shutil.copyfile(cookie_file, tmp_cookie_path)
-        print(f"Cookies: loaded from {cookie_file}")
-        return {"cookiefile": tmp_cookie_path}
+        with open(cookie_file, "r", encoding="utf-8", errors="replace") as f:
+            opts = save(f.read(), cookie_file)
+        if opts:
+            return opts
 
-    # 3) Read cookies straight from a local browser (only works on your own PC)
+    # 4) Read cookies straight from a local browser (only works on your own PC)
     browser = os.environ.get("YTDLP_COOKIES_BROWSER", "").strip()
     if browser:
         print(f"Cookies: using browser '{browser}'")
