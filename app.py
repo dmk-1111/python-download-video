@@ -1,5 +1,5 @@
 """
-Backend API wrapping the yt-dlp downloader logic, for TikTok videos.
+Backend API wrapping the yt-dlp downloader logic.
 
 Local run:
     python app.py            -> http://127.0.0.1:5000
@@ -15,7 +15,6 @@ import re
 import subprocess
 import threading
 import uuid
-from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 from flask import Flask, jsonify, request, send_from_directory
@@ -42,17 +41,6 @@ else:
 
 DOWNLOAD_DIR = os.path.abspath(DOWNLOAD_DIR)
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
-# Only these hosts (and their subdomains, e.g. www., vm., vt.) are accepted.
-ALLOWED_HOSTS = ("tiktok.com", "douyin.com")
-
-# Optional: path to a Netscape-format cookies.txt. Douyin often refuses
-# requests without fresh browser cookies.
-COOKIES_FILE = os.environ.get("COOKIES_FILE")
-
-# TikTok titles are long captions full of hashtags/emojis, so name files by
-# uploader + video id instead, and force filesystem-safe characters.
-OUTPUT_TEMPLATE = os.path.join(DOWNLOAD_DIR, "%(uploader|tiktok).40s_%(id)s.%(ext)s")
 
 jobs = {}
 jobs_lock = threading.Lock()
@@ -112,72 +100,31 @@ def preflight(_):
 
 # ---------- Helpers ----------
 
-def normalize_tiktok_url(raw):
-    """
-    Pull a TikTok URL out of whatever the user pasted (share text, missing
-    https://, trailing punctuation). Returns a clean URL, or None if invalid.
-    """
-    raw = (raw or "").strip()
-
-    match = re.search(
-        r"(?:https?://)?(?:[a-z0-9-]+\.)*(?:tiktok|douyin)\.com/[^\s]*",
-        raw,
-        flags=re.IGNORECASE,
-    )
-    if not match:
-        return None
-
-    url = match.group(0).rstrip(".,;)\"'")
-    if not url.lower().startswith(("http://", "https://")):
-        url = "https://" + url
-
-    try:
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-    except ValueError:
-        return None
-
-    if not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
-        return None
-
-    # Douyin feed/modal links (e.g. /jingxuan/acg?modal_id=123) -> /video/123
-    if host.endswith("douyin.com"):
-        modal_id = parse_qs(parsed.query).get("modal_id", [None])[0]
-        if modal_id and modal_id.isdigit():
-            return f"https://www.douyin.com/video/{modal_id}"
-
-    return url
+def get_best_format(target_height, ffmpeg_available):
+    if ffmpeg_available:
+        return (
+            f"bestvideo[height<={target_height}][ext=mp4]+bestaudio[ext=m4a]"
+            f"/best[height<={target_height}][ext=mp4]/best"
+        )
+    return f"best[height<={target_height}][ext=mp4]/best[ext=mp4]/best"
 
 
-def get_best_format(quality):
-    """
-    TikTok serves combined audio+video MP4 files (H.264 and sometimes H.265),
-    so no merging is needed. Prefer H.264 for the widest player compatibility.
-    """
-    if quality == "best":
-        return "best[vcodec^=h264]/best[ext=mp4]/best"
-
-    h = int(quality.replace("p", ""))
-    return (
-        f"best[height<={h}][vcodec^=h264]"
-        f"/best[height<={h}][ext=mp4]"
-        f"/best[height<={h}]"
-        f"/best"
-    )
-
-
-def list_qualities(info):
+def list_qualities(info, ffmpeg_available):
     heights = set()
 
     for f in info.get("formats", []):
         height = f.get("height")
-        has_video = f.get("vcodec") not in (None, "none")
-        if height and has_video:
+        if not height:
+            continue
+
+        # Without FFmpeg, only formats containing video and audio work.
+        if ffmpeg_available or (
+            f.get("acodec") not in (None, "none")
+            and f.get("vcodec") not in (None, "none")
+        ):
             heights.add(height)
 
-    qualities = [f"{h}p" for h in sorted(heights)]
-    # Some TikTok posts (e.g. photo slideshows / odd formats) expose no height.
-    return qualities or ["best"]
+    return [f"{h}p" for h in sorted(heights)]
 
 
 # ---------- Routes ----------
@@ -186,7 +133,7 @@ def list_qualities(info):
 def home():
     return jsonify(
         ok=True,
-        message="TikTok Downloader API is running successfully!",
+        message="Video Downloader API is running successfully!",
         ffmpeg=FFMPEG_AVAILABLE,
         endpoints=[
             "/api/status",
@@ -210,17 +157,12 @@ def status():
 
 @app.post("/api/info")
 def info():
-    raw = (request.get_json(silent=True) or {}).get("url", "")
+    url = (request.get_json(silent=True) or {}).get("url", "").strip()
 
-    if not raw.strip():
-        return jsonify(error="Missing url"), 400
-    url = normalize_tiktok_url(raw)
     if not url:
-        return jsonify(error="Please provide a valid TikTok video link"), 400
+        return jsonify(error="Missing url"), 400
 
     opts = {"quiet": True, "noplaylist": True}
-    if COOKIES_FILE:
-        opts["cookiefile"] = COOKIES_FILE
     if FFMPEG_AVAILABLE:
         opts["ffmpeg_location"] = FFMPEG_PATH
 
@@ -229,11 +171,11 @@ def info():
             data = ydl.extract_info(url, download=False)
 
         return jsonify(
-            title=data.get("title") or data.get("description") or "TikTok video",
+            title=data.get("title", "Unknown"),
             duration=int(data.get("duration") or 0),
             thumbnail=data.get("thumbnail"),
-            uploader=data.get("uploader") or data.get("creator"),
-            qualities=list_qualities(data),
+            uploader=data.get("uploader"),
+            qualities=list_qualities(data, FFMPEG_AVAILABLE),
             ffmpeg=FFMPEG_AVAILABLE,
         )
 
@@ -265,17 +207,15 @@ def run_download(job_id, url, quality):
             elif d["status"] == "finished":
                 job.update(status="processing", percent=100)
 
+    height = int(quality.replace("p", ""))
+
     opts = {
         "progress_hooks": [hook],
-        "outtmpl": OUTPUT_TEMPLATE,
-        "format": get_best_format(quality),
+        "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
+        "format": get_best_format(height, FFMPEG_AVAILABLE),
         "noplaylist": True,
         "quiet": True,
-        "restrictfilenames": True,
     }
-
-    if COOKIES_FILE:
-        opts["cookiefile"] = COOKIES_FILE
 
     if FFMPEG_AVAILABLE:
         opts.update({
@@ -312,13 +252,11 @@ def run_download(job_id, url, quality):
 def download():
     body = request.get_json(silent=True) or {}
 
-    url = normalize_tiktok_url(body.get("url", ""))
+    url = body.get("url", "").strip()
     quality = body.get("quality", "")
 
-    if not re.fullmatch(r"\d+p|best", quality):
-        return jsonify(error="quality (e.g. 720p or best) is required"), 400
-    if not url:
-        return jsonify(error="Please provide a valid TikTok video link"), 400
+    if not url or not re.fullmatch(r"\d+p", quality):
+        return jsonify(error="url and quality (e.g. 720p) are required"), 400
 
     job_id = uuid.uuid4().hex
 
