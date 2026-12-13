@@ -1,31 +1,21 @@
 """
-Backend API wrapping the yt-dlp downloader logic.
+Backend API wrapping the yt-dlp downloader logic, for TikTok videos.
 
 Local run:
     python app.py            -> http://127.0.0.1:5000
 
 Production (Railway / Render / Fly.io / VPS):
-    gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 300
+    gunicorn app:app --bind 0.0.0.0:$PORT --threads 4 --timeout 300
 
-IMPORTANT: use ONE worker (--workers 1). Job progress lives in memory, so
-multiple workers would not see each other's jobs.
-
-YouTube "Sign in to confirm you're not a bot" fix - provide cookies ONE of these ways:
-    1) Local PC:   set YTDLP_COOKIES_BROWSER=chrome   (or firefox, edge, brave, ...)
-    2) Cookie file: put cookies.txt next to app.py, or set YTDLP_COOKIES_FILE=/path/cookies.txt
-    3) Server env:  set YTDLP_COOKIES to the full text of an exported cookies.txt
-
-Videos are saved to ./downloads.
+Videos are saved to ./downloads (or /tmp/downloads on Vercel).
 """
 
-import base64
-import json
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import uuid
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 from flask import Flask, jsonify, request, send_from_directory
@@ -37,6 +27,8 @@ except Exception as e:  # keep the app importable even if the package is missing
     imageio_ffmpeg = None
 
 # NOTE: Do NOT define `handler = app` or `application = app`.
+# Vercel treats a variable named `handler` as an http.server handler class,
+# which crashes a Flask app with FUNCTION_INVOCATION_FAILED.
 app = Flask(__name__)
 
 # ---------- Configuration ----------
@@ -50,6 +42,17 @@ else:
 
 DOWNLOAD_DIR = os.path.abspath(DOWNLOAD_DIR)
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+# Only these hosts (and their subdomains, e.g. www., vm., vt.) are accepted.
+ALLOWED_HOSTS = ("tiktok.com", "douyin.com")
+
+# Optional: path to a Netscape-format cookies.txt. Douyin often refuses
+# requests without fresh browser cookies.
+COOKIES_FILE = os.environ.get("COOKIES_FILE")
+
+# TikTok titles are long captions full of hashtags/emojis, so name files by
+# uploader + video id instead, and force filesystem-safe characters.
+OUTPUT_TEMPLATE = os.path.join(DOWNLOAD_DIR, "%(uploader|tiktok).40s_%(id)s.%(ext)s")
 
 jobs = {}
 jobs_lock = threading.Lock()
@@ -92,162 +95,6 @@ if FFMPEG_AVAILABLE:
     print(f"FFmpeg path: {FFMPEG_PATH}")
 
 
-# ---------- Cookies (fixes the YouTube bot check) ----------
-
-NETSCAPE_HEADER = "# Netscape HTTP Cookie File"
-
-
-def normalize_cookies(raw):
-    """
-    Convert whatever cookie text we were given into valid Netscape format.
-
-    Handles the usual problems:
-      - JSON exports (EditThisCookie / Cookie-Editor style)
-      - tabs turned into spaces (happens when pasting into env var boxes)
-      - literal "\\n" instead of real new lines
-      - missing "# Netscape HTTP Cookie File" header
-      - Windows line endings / BOM
-    Returns the fixed text, or None if no cookie lines were found.
-    """
-    text = raw.lstrip("﻿").strip()
-    if not text:
-        return None
-
-    # Env var UIs sometimes store new lines as the two characters \ and n
-    if "\n" not in text and "\\n" in text:
-        text = text.replace("\\n", "\n")
-    text = text.replace("\\t", "\t").replace("\r\n", "\n").replace("\r", "\n")
-
-    lines = []
-
-    # --- JSON export ---
-    if text.startswith("[") or text.startswith("{"):
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict):
-                data = data.get("cookies", [])
-            for c in data:
-                domain = c.get("domain", "")
-                if not domain:
-                    continue
-                include_sub = "TRUE" if domain.startswith(".") else "FALSE"
-                expiry = int(c.get("expirationDate") or c.get("expires") or 0)
-                lines.append("\t".join([
-                    domain,
-                    include_sub,
-                    c.get("path", "/"),
-                    "TRUE" if c.get("secure") else "FALSE",
-                    str(expiry),
-                    str(c.get("name", "")),
-                    str(c.get("value", "")),
-                ]))
-        except (ValueError, AttributeError, TypeError) as e:
-            print(f"Cookies: could not parse JSON cookies: {e}")
-            return None
-
-    # --- Netscape-ish text ---
-    else:
-        for line in text.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
-            # "#HttpOnly_" lines are real cookies; other "#" lines are comments
-            if line.startswith("#") and not line.startswith("#HttpOnly_"):
-                continue
-            parts = line.split("\t")
-            if len(parts) != 7:
-                parts = line.split(None, 6)  # tabs became spaces -> re-split
-            if len(parts) != 7:
-                continue
-            lines.append("\t".join(p.strip() for p in parts))
-
-    if not lines:
-        return None
-    return NETSCAPE_HEADER + "\n" + "\n".join(lines) + "\n"
-
-
-def build_cookie_opts():
-    """
-    Build yt-dlp cookie options from the environment.
-
-    The cookie data is always cleaned up and written to a private file in the
-    temp directory, because yt-dlp WRITES to its cookie file and the original
-    may be read-only or badly formatted.
-    """
-    tmp_cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies_clean.txt")
-
-    def save(raw, source):
-        fixed = normalize_cookies(raw)
-        if not fixed:
-            print(f"Cookies: {source} has no valid cookie lines - ignoring it")
-            return None
-        with open(tmp_cookie_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(fixed)
-        count = fixed.count("\n") - 1
-        print(f"Cookies: loaded {count} cookies from {source}")
-        return {"cookiefile": tmp_cookie_path}
-
-    # 1) Base64 of cookies.txt in an env var (safest for any hosting panel)
-    b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
-    if b64:
-        try:
-            raw = base64.b64decode(b64).decode("utf-8", errors="replace")
-            opts = save(raw, "YTDLP_COOKIES_B64")
-            if opts:
-                return opts
-        except Exception as e:
-            print(f"Cookies: YTDLP_COOKIES_B64 is not valid base64: {e}")
-
-    # 2) Full cookies.txt text in an env var
-    cookie_text = os.environ.get("YTDLP_COOKIES", "")
-    if cookie_text.strip():
-        opts = save(cookie_text, "YTDLP_COOKIES")
-        if opts:
-            return opts
-
-    # 3) A cookies file on disk
-    cookie_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip() or os.path.join(
-        BASE_DIR, "cookies.txt"
-    )
-    if os.path.isfile(cookie_file):
-        with open(cookie_file, "r", encoding="utf-8", errors="replace") as f:
-            opts = save(f.read(), cookie_file)
-        if opts:
-            return opts
-
-    # 4) Read cookies straight from a local browser (only works on your own PC)
-    browser = os.environ.get("YTDLP_COOKIES_BROWSER", "").strip()
-    if browser:
-        print(f"Cookies: using browser '{browser}'")
-        return {"cookiesfrombrowser": (browser,)}
-
-    print("Cookies: none configured (YouTube may ask you to sign in)")
-    return {}
-
-
-COOKIE_OPTS = build_cookie_opts()
-
-
-def base_opts():
-    """Options shared by every yt-dlp call."""
-    opts = {"quiet": True, "noplaylist": True, **COOKIE_OPTS}
-    if FFMPEG_AVAILABLE:
-        opts["ffmpeg_location"] = FFMPEG_PATH
-    return opts
-
-
-def friendly_error(e):
-    """Turn yt-dlp's raw error into something actionable."""
-    msg = str(e)
-    if "confirm you" in msg and "not a bot" in msg:
-        return (
-            "YouTube blocked the request (bot check). Add cookies: set "
-            "YTDLP_COOKIES_BROWSER, provide cookies.txt, or set YTDLP_COOKIES. "
-            "Also update yt-dlp. Datacenter/VPN IPs are often blocked even with cookies."
-        )
-    return msg
-
-
 # ---------- CORS ----------
 
 @app.after_request
@@ -265,33 +112,72 @@ def preflight(_):
 
 # ---------- Helpers ----------
 
-def get_best_format(target_height, ffmpeg_available):
-    if ffmpeg_available:
-        return (
-            f"bestvideo[height<={target_height}][ext=mp4]+bestaudio[ext=m4a]"
-            f"/bestvideo[height<={target_height}]+bestaudio"
-            f"/best[height<={target_height}]"
-            f"/best"
-        )
-    return f"best[height<={target_height}][ext=mp4]/best[height<={target_height}]/best"
+def normalize_tiktok_url(raw):
+    """
+    Pull a TikTok URL out of whatever the user pasted (share text, missing
+    https://, trailing punctuation). Returns a clean URL, or None if invalid.
+    """
+    raw = (raw or "").strip()
+
+    match = re.search(
+        r"(?:https?://)?(?:[a-z0-9-]+\.)*(?:tiktok|douyin)\.com/[^\s]*",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    url = match.group(0).rstrip(".,;)\"'")
+    if not url.lower().startswith(("http://", "https://")):
+        url = "https://" + url
+
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return None
+
+    if not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
+        return None
+
+    # Douyin feed/modal links (e.g. /jingxuan/acg?modal_id=123) -> /video/123
+    if host.endswith("douyin.com"):
+        modal_id = parse_qs(parsed.query).get("modal_id", [None])[0]
+        if modal_id and modal_id.isdigit():
+            return f"https://www.douyin.com/video/{modal_id}"
+
+    return url
 
 
-def list_qualities(info, ffmpeg_available):
+def get_best_format(quality):
+    """
+    TikTok serves combined audio+video MP4 files (H.264 and sometimes H.265),
+    so no merging is needed. Prefer H.264 for the widest player compatibility.
+    """
+    if quality == "best":
+        return "best[vcodec^=h264]/best[ext=mp4]/best"
+
+    h = int(quality.replace("p", ""))
+    return (
+        f"best[height<={h}][vcodec^=h264]"
+        f"/best[height<={h}][ext=mp4]"
+        f"/best[height<={h}]"
+        f"/best"
+    )
+
+
+def list_qualities(info):
     heights = set()
 
     for f in info.get("formats", []):
         height = f.get("height")
-        if not height:
-            continue
-
-        # Without FFmpeg, only formats containing video and audio work.
-        if ffmpeg_available or (
-            f.get("acodec") not in (None, "none")
-            and f.get("vcodec") not in (None, "none")
-        ):
+        has_video = f.get("vcodec") not in (None, "none")
+        if height and has_video:
             heights.add(height)
 
-    return [f"{h}p" for h in sorted(heights)]
+    qualities = [f"{h}p" for h in sorted(heights)]
+    # Some TikTok posts (e.g. photo slideshows / odd formats) expose no height.
+    return qualities or ["best"]
 
 
 # ---------- Routes ----------
@@ -300,9 +186,8 @@ def list_qualities(info, ffmpeg_available):
 def home():
     return jsonify(
         ok=True,
-        message="Video Downloader API is running successfully!",
+        message="TikTok Downloader API is running successfully!",
         ffmpeg=FFMPEG_AVAILABLE,
-        cookies=bool(COOKIE_OPTS),
         endpoints=[
             "/api/status",
             "/api/info",
@@ -319,34 +204,41 @@ def status():
         ok=True,
         ffmpeg=FFMPEG_AVAILABLE,
         ffmpeg_path=FFMPEG_PATH if FFMPEG_AVAILABLE else None,
-        cookies=bool(COOKIE_OPTS),
-        yt_dlp_version=yt_dlp.version.__version__,
         download_dir=DOWNLOAD_DIR,
     )
 
 
 @app.post("/api/info")
 def info():
-    url = (request.get_json(silent=True) or {}).get("url", "").strip()
+    raw = (request.get_json(silent=True) or {}).get("url", "")
 
-    if not url:
+    if not raw.strip():
         return jsonify(error="Missing url"), 400
+    url = normalize_tiktok_url(raw)
+    if not url:
+        return jsonify(error="Please provide a valid TikTok video link"), 400
+
+    opts = {"quiet": True, "noplaylist": True}
+    if COOKIES_FILE:
+        opts["cookiefile"] = COOKIES_FILE
+    if FFMPEG_AVAILABLE:
+        opts["ffmpeg_location"] = FFMPEG_PATH
 
     try:
-        with yt_dlp.YoutubeDL(base_opts()) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             data = ydl.extract_info(url, download=False)
 
         return jsonify(
-            title=data.get("title", "Unknown"),
+            title=data.get("title") or data.get("description") or "TikTok video",
             duration=int(data.get("duration") or 0),
             thumbnail=data.get("thumbnail"),
-            uploader=data.get("uploader"),
-            qualities=list_qualities(data, FFMPEG_AVAILABLE),
+            uploader=data.get("uploader") or data.get("creator"),
+            qualities=list_qualities(data),
             ffmpeg=FFMPEG_AVAILABLE,
         )
 
     except Exception as e:
-        return jsonify(error=friendly_error(e)), 400
+        return jsonify(error=str(e)), 400
 
 
 # ---------- Download Worker ----------
@@ -371,21 +263,25 @@ def run_download(job_id, url, quality):
                 )
 
             elif d["status"] == "finished":
-                # Video and audio download separately, so "finished" can fire
-                # twice. Keep the status as processing without forcing 100%.
-                job.update(status="processing")
+                job.update(status="processing", percent=100)
 
-    height = int(quality.replace("p", ""))
-
-    opts = base_opts()
-    opts.update({
+    opts = {
         "progress_hooks": [hook],
-        "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
-        "format": get_best_format(height, FFMPEG_AVAILABLE),
-    })
+        "outtmpl": OUTPUT_TEMPLATE,
+        "format": get_best_format(quality),
+        "noplaylist": True,
+        "quiet": True,
+        "restrictfilenames": True,
+    }
+
+    if COOKIES_FILE:
+        opts["cookiefile"] = COOKIES_FILE
 
     if FFMPEG_AVAILABLE:
-        opts["merge_output_format"] = "mp4"
+        opts.update({
+            "ffmpeg_location": FFMPEG_PATH,
+            "merge_output_format": "mp4",
+        })
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -407,7 +303,7 @@ def run_download(job_id, url, quality):
 
     except Exception as e:
         with jobs_lock:
-            jobs[job_id].update(status="error", error=friendly_error(e))
+            jobs[job_id].update(status="error", error=str(e))
 
 
 # ---------- Download API ----------
@@ -416,11 +312,13 @@ def run_download(job_id, url, quality):
 def download():
     body = request.get_json(silent=True) or {}
 
-    url = body.get("url", "").strip()
+    url = normalize_tiktok_url(body.get("url", ""))
     quality = body.get("quality", "")
 
-    if not url or not re.fullmatch(r"\d+p", quality):
-        return jsonify(error="url and quality (e.g. 720p) are required"), 400
+    if not re.fullmatch(r"\d+p|best", quality):
+        return jsonify(error="quality (e.g. 720p or best) is required"), 400
+    if not url:
+        return jsonify(error="Please provide a valid TikTok video link"), 400
 
     job_id = uuid.uuid4().hex
 
@@ -442,7 +340,7 @@ def progress(job_id):
         job = jobs.get(job_id)
         if not job:
             return jsonify(error="Unknown job"), 404
-        return jsonify(dict(job)), 200
+        return jsonify(job), 200
 
 
 # ---------- Files API ----------
