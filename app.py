@@ -100,7 +100,7 @@ def build_cookie_opts():
     yt-dlp WRITES to its cookie file, so we always give it a private copy in
     the temp directory instead of the original (which may be read-only).
     """
-    tmp_cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+    tmp_cookie_path = os.path.join(tempfile.gettempdir(), "cookies.txt")
 
     # 1) Full cookies.txt content in an env var (best for Railway/Render/etc.)
     cookie_text = os.environ.get("YTDLP_COOKIES", "")
