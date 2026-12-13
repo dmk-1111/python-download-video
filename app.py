@@ -5,14 +5,24 @@ Local run:
     python app.py            -> http://127.0.0.1:5000
 
 Production (Railway / Render / Fly.io / VPS):
-    gunicorn app:app --bind 0.0.0.0:$PORT --threads 4 --timeout 300
+    gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 300
 
-Videos are saved to ./downloads (or /tmp/downloads on Vercel).
+IMPORTANT: use ONE worker (--workers 1). Job progress lives in memory, so
+multiple workers would not see each other's jobs.
+
+YouTube "Sign in to confirm you're not a bot" fix - provide cookies ONE of these ways:
+    1) Local PC:   set YTDLP_COOKIES_BROWSER=chrome   (or firefox, edge, brave, ...)
+    2) Cookie file: put cookies.txt next to app.py, or set YTDLP_COOKIES_FILE=/path/cookies.txt
+    3) Server env:  set YTDLP_COOKIES to the full text of an exported cookies.txt
+
+Videos are saved to ./downloads.
 """
 
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import uuid
 
@@ -26,8 +36,6 @@ except Exception as e:  # keep the app importable even if the package is missing
     imageio_ffmpeg = None
 
 # NOTE: Do NOT define `handler = app` or `application = app`.
-# Vercel treats a variable named `handler` as an http.server handler class,
-# which crashes a Flask app with FUNCTION_INVOCATION_FAILED.
 app = Flask(__name__)
 
 # ---------- Configuration ----------
@@ -83,6 +91,67 @@ if FFMPEG_AVAILABLE:
     print(f"FFmpeg path: {FFMPEG_PATH}")
 
 
+# ---------- Cookies (fixes the YouTube bot check) ----------
+
+def build_cookie_opts():
+    """
+    Build yt-dlp cookie options from the environment.
+
+    yt-dlp WRITES to its cookie file, so we always give it a private copy in
+    the temp directory instead of the original (which may be read-only).
+    """
+    tmp_cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+
+    # 1) Full cookies.txt content in an env var (best for Railway/Render/etc.)
+    cookie_text = os.environ.get("YTDLP_COOKIES", "")
+    if cookie_text.strip():
+        with open(tmp_cookie_path, "w", encoding="utf-8") as f:
+            f.write(cookie_text.replace("\\n", "\n"))
+        print("Cookies: loaded from YTDLP_COOKIES")
+        return {"cookiefile": tmp_cookie_path}
+
+    # 2) A cookies.txt file on disk
+    cookie_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip() or os.path.join(
+        BASE_DIR, "cookies.txt"
+    )
+    if os.path.isfile(cookie_file):
+        shutil.copyfile(cookie_file, tmp_cookie_path)
+        print(f"Cookies: loaded from {cookie_file}")
+        return {"cookiefile": tmp_cookie_path}
+
+    # 3) Read cookies straight from a local browser (only works on your own PC)
+    browser = os.environ.get("YTDLP_COOKIES_BROWSER", "").strip()
+    if browser:
+        print(f"Cookies: using browser '{browser}'")
+        return {"cookiesfrombrowser": (browser,)}
+
+    print("Cookies: none configured (YouTube may ask you to sign in)")
+    return {}
+
+
+COOKIE_OPTS = build_cookie_opts()
+
+
+def base_opts():
+    """Options shared by every yt-dlp call."""
+    opts = {"quiet": True, "noplaylist": True, **COOKIE_OPTS}
+    if FFMPEG_AVAILABLE:
+        opts["ffmpeg_location"] = FFMPEG_PATH
+    return opts
+
+
+def friendly_error(e):
+    """Turn yt-dlp's raw error into something actionable."""
+    msg = str(e)
+    if "confirm you" in msg and "not a bot" in msg:
+        return (
+            "YouTube blocked the request (bot check). Add cookies: set "
+            "YTDLP_COOKIES_BROWSER, provide cookies.txt, or set YTDLP_COOKIES. "
+            "Also update yt-dlp. Datacenter/VPN IPs are often blocked even with cookies."
+        )
+    return msg
+
+
 # ---------- CORS ----------
 
 @app.after_request
@@ -104,9 +173,11 @@ def get_best_format(target_height, ffmpeg_available):
     if ffmpeg_available:
         return (
             f"bestvideo[height<={target_height}][ext=mp4]+bestaudio[ext=m4a]"
-            f"/best[height<={target_height}][ext=mp4]/best"
+            f"/bestvideo[height<={target_height}]+bestaudio"
+            f"/best[height<={target_height}]"
+            f"/best"
         )
-    return f"best[height<={target_height}][ext=mp4]/best[ext=mp4]/best"
+    return f"best[height<={target_height}][ext=mp4]/best[height<={target_height}]/best"
 
 
 def list_qualities(info, ffmpeg_available):
@@ -135,6 +206,7 @@ def home():
         ok=True,
         message="Video Downloader API is running successfully!",
         ffmpeg=FFMPEG_AVAILABLE,
+        cookies=bool(COOKIE_OPTS),
         endpoints=[
             "/api/status",
             "/api/info",
@@ -151,6 +223,8 @@ def status():
         ok=True,
         ffmpeg=FFMPEG_AVAILABLE,
         ffmpeg_path=FFMPEG_PATH if FFMPEG_AVAILABLE else None,
+        cookies=bool(COOKIE_OPTS),
+        yt_dlp_version=yt_dlp.version.__version__,
         download_dir=DOWNLOAD_DIR,
     )
 
@@ -162,12 +236,8 @@ def info():
     if not url:
         return jsonify(error="Missing url"), 400
 
-    opts = {"quiet": True, "noplaylist": True}
-    if FFMPEG_AVAILABLE:
-        opts["ffmpeg_location"] = FFMPEG_PATH
-
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with yt_dlp.YoutubeDL(base_opts()) as ydl:
             data = ydl.extract_info(url, download=False)
 
         return jsonify(
@@ -180,7 +250,7 @@ def info():
         )
 
     except Exception as e:
-        return jsonify(error=str(e)), 400
+        return jsonify(error=friendly_error(e)), 400
 
 
 # ---------- Download Worker ----------
@@ -205,23 +275,21 @@ def run_download(job_id, url, quality):
                 )
 
             elif d["status"] == "finished":
-                job.update(status="processing", percent=100)
+                # Video and audio download separately, so "finished" can fire
+                # twice. Keep the status as processing without forcing 100%.
+                job.update(status="processing")
 
     height = int(quality.replace("p", ""))
 
-    opts = {
+    opts = base_opts()
+    opts.update({
         "progress_hooks": [hook],
         "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
         "format": get_best_format(height, FFMPEG_AVAILABLE),
-        "noplaylist": True,
-        "quiet": True,
-    }
+    })
 
     if FFMPEG_AVAILABLE:
-        opts.update({
-            "ffmpeg_location": FFMPEG_PATH,
-            "merge_output_format": "mp4",
-        })
+        opts["merge_output_format"] = "mp4"
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -243,7 +311,7 @@ def run_download(job_id, url, quality):
 
     except Exception as e:
         with jobs_lock:
-            jobs[job_id].update(status="error", error=str(e))
+            jobs[job_id].update(status="error", error=friendly_error(e))
 
 
 # ---------- Download API ----------
@@ -278,7 +346,7 @@ def progress(job_id):
         job = jobs.get(job_id)
         if not job:
             return jsonify(error="Unknown job"), 404
-        return jsonify(job), 200
+        return jsonify(dict(job)), 200
 
 
 # ---------- Files API ----------
